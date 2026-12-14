@@ -59,8 +59,25 @@ window.__errors=[];
 // error - from the browser, a content blocker, an extension - must never blank a
 // screen that is about to work. Record it, wait, then check whether the app actually
 // rendered. Only a page that is still empty after the wait is a real failure.
+// Errors only mattered while the page lived, and the page dying is exactly the
+// event worth diagnosing. Persist each one so it is still readable AFTER the
+// reload, under Settings -> Recent errors. Capped at 20, newest last.
+window.__logErr=function(line){
+  try{
+    var k='kp_errlog';
+    var a=JSON.parse(localStorage.getItem(k)||'[]');
+    if(!Array.isArray(a))a=[];
+    a.push({t:new Date().toISOString(),m:String(line).slice(0,300),
+            v:(navigator&&navigator.userAgent||'').slice(0,120),
+            on:(navigator&&'onLine' in navigator)?navigator.onLine:null});
+    while(a.length>20)a.shift();
+    localStorage.setItem(k,JSON.stringify(a));
+  }catch(e){}
+};
 window.__crash=function(msg,src,line){
-  window.__errors.push((msg||'?')+(src?(' @'+src+':'+(line||'?')):''));
+  var entry=(msg||'?')+(src?(' @'+src+':'+(line||'?')):'');
+  window.__errors.push(entry);
+  window.__logErr(entry);
   clearTimeout(window.__crashTimer);
   window.__crashTimer=setTimeout(function(){window.__showCrash(msg,src,line)},2500);
 };
@@ -2165,12 +2182,54 @@ function TrendsPanel({t}){
 function Cleaners({cleaners,extras,cleanerExtras,notify,loadData,t}){
   const[show,setShow]=useState(false);const[ed,setEd]=useState(null);const[f,setF]=useState({name:'',address:'',rate:'',route:'east',min_weight:10,congestion_zone:false,congestion_rate:5,delivery_charge:false,delivery_rate:0,has_addresses:false,billing_cycle:'weekly',settles_monthly:false,cycle_weeks:4,cycle_anchor:'',ticket_format:'',dba_name:'',dba_address:'',dba_phone:'',print_invoice:true,flat_monthly_rate:'',flat_rate_services:'',invoice_series_next:''});const[showPrices,setShowPrices]=useState(null);const[showDba,setShowDba]=useState(false);
   const[showAddrs,setShowAddrs]=useState(null);const[addrList,setAddrList]=useState([]);const[newAddr,setNewAddr]=useState('');const[newApt,setNewApt]=useState('');const[editAddr,setEditAddr]=useState(null);
-  const save=async e=>{e.preventDefault();if(!f.name||!f.rate){alert('Fill fields');return}
+  const[draft,setDraft]=useState(null);
+
+  // -------------------------------------------------------------------------
+  // Edits used to live only in React state. Anything that ended the page -
+  // iOS discarding the tab under memory pressure, a reload, a dropped signal -
+  // took the half-finished form with it. The draft is written on every
+  // keystroke, so the work outlives the page and can be put back.
+  // -------------------------------------------------------------------------
+  const draftAge=(ts)=>{var m=Math.round((Date.now()-(ts||0))/60000);
+    if(m<1)return 'moments ago'; if(m<60)return m+' minute'+(m===1?'':'s')+' ago';
+    var h=Math.round(m/60); if(h<24)return h+' hour'+(h===1?'':'s')+' ago';
+    var d=Math.round(h/24); return d+' day'+(d===1?'':'s')+' ago'};
+  const DKEY='kp_cleaner_draft';
+  const draftId=()=>ed?String(ed.id):'new';
+  const readDrafts=()=>{try{var o=JSON.parse(localStorage.getItem(DKEY)||'{}');return (o&&typeof o==='object')?o:{}}catch(e){return {}}};
+  const writeDraft=(id,obj)=>{try{var o=readDrafts();o[id]={at:Date.now(),f:obj};localStorage.setItem(DKEY,JSON.stringify(o))}catch(e){}};
+  const dropDraft=(id)=>{try{var o=readDrafts();delete o[id];localStorage.setItem(DKEY,JSON.stringify(o))}catch(e){}};
+  const peekDraft=(id)=>{var d=readDrafts()[id];return (d&&d.f)?d:null};
+
+  // The first render with the form open is the BASELINE - the values as they stand
+  // in the database. Writing a draft there would overwrite the very draft being
+  // recovered, and would flag "unsaved changes" on a form nobody touched. So the
+  // baseline is recorded, not written, and only a real divergence from it is kept.
+  const baseRef=React.useRef(null);
+  useEffect(()=>{
+    if(!show){baseRef.current=null;return}
+    var now=JSON.stringify(f);
+    if(baseRef.current===null){baseRef.current=now;return}
+    if(now===baseRef.current){dropDraft(draftId());return}
+    writeDraft(draftId(),f);
+  },[f,show,ed]);
+
+  const restoreDraft=()=>{ if(draft&&draft.f){setF(draft.f);setShowDba(!!draft.f.dba_name)} setDraft(null) };
+  const discardDraft=()=>{ dropDraft(draftId()); setDraft(null) };
+
+  const save=async e=>{e.preventDefault();
+    // A flat-rate customer has no $/lb. Requiring one forced a made-up number
+    // into the record - a number that would be believed if the flat rate were
+    // ever cleared. Either price is enough; both is fine.
+    var hasLb=f.rate!==''&&f.rate!==null&&f.rate!==undefined&&parseFloat(f.rate)>0;
+    var hasFlat=parseFloat(f.flat_monthly_rate||0)>0;
+    if(!f.name){alert('Enter a name.');return}
+    if(!hasLb&&!hasFlat){alert('Enter a price: either a rate per pound, or a flat rate per month.');return}
     if(f.address&&String(f.address).trim()){
       var ck=addrCheck(f.address);
       if(ck.level==='bad'&&!confirm('This pickup address will misroute a driver:\n\n'+f.address+'\n\n'+ck.msg+'\n\nSave anyway?'))return;
     }
-    try{if(ed)await api.put('/cleaners/'+ed.id,f);else await api.post('/cleaners',f);notify(ed?'Updated':'Added');await loadData();setShow(false);setEd(null);setShowDba(false);setF({name:'',address:'',rate:'',route:'east',min_weight:10,congestion_zone:false,congestion_rate:5,delivery_charge:false,delivery_rate:0,has_addresses:false,billing_cycle:'weekly',settles_monthly:false,cycle_weeks:4,cycle_anchor:'',ticket_format:'',dba_name:'',dba_address:'',dba_phone:'',print_invoice:true,flat_monthly_rate:'',flat_rate_services:'',invoice_series_next:''})}catch(e){alert(e.message)}};
+    try{if(ed)await api.put('/cleaners/'+ed.id,f);else await api.post('/cleaners',f);notify(ed?'Updated':'Added');dropDraft(draftId());setDraft(null);await loadData();setShow(false);setEd(null);setShowDba(false);setF({name:'',address:'',rate:'',route:'east',min_weight:10,congestion_zone:false,congestion_rate:5,delivery_charge:false,delivery_rate:0,has_addresses:false,billing_cycle:'weekly',settles_monthly:false,cycle_weeks:4,cycle_anchor:'',ticket_format:'',dba_name:'',dba_address:'',dba_phone:'',print_invoice:true,flat_monthly_rate:'',flat_rate_services:'',invoice_series_next:''})}catch(e){alert(e.message)}};
   const del=async id=>{if(!confirm(t.delete+'?'))return;try{await api.del('/cleaners/'+id);notify('Deleted');await loadData()}catch(e){alert(e.message)}};
   const loadAddrs=async(cid)=>{try{const a=await api.get('/cleaner-addresses/'+cid);setAddrList(a)}catch(e){setAddrList([])}};
   const addAddr=async()=>{if(!newAddr.trim()){alert('Enter address');return}
@@ -2190,7 +2249,7 @@ function Cleaners({cleaners,extras,cleanerExtras,notify,loadData,t}){
           React.createElement('div',{style:{display:'inline-block',padding:'4px 12px',borderRadius:'6px',fontSize:'12px',fontWeight:'bold',background:c.route==='east'?'#3b82f6':'#f59e0b'}},c.route==='east'?'\ud83d\uddfd East':'\ud83c\udf06 West'),
           c.congestion_zone&&React.createElement('div',{style:{display:'inline-block',padding:'4px 12px',borderRadius:'6px',fontSize:'12px',fontWeight:'bold',background:'#dc2626'}},'\ud83d\ude97 Congestion $'+parseFloat(c.congestion_rate||5).toFixed(2)+'/day'),c.print_invoice===false&&React.createElement('div',{style:{display:'inline-block',padding:'4px 12px',borderRadius:'6px',fontSize:'12px',fontWeight:'bold',background:'#475569',color:'#e2e8f0',marginLeft:'6px'}},'\ud83d\udeab Not in All PDF')),
         React.createElement('div',{style:{display:'flex',gap:'8px',marginTop:'12px',flexWrap:'wrap'}},
-          React.createElement('button',{onClick:()=>{setEd(c);setF({name:c.name,address:c.address||'',rate:c.rate,route:c.route,min_weight:c.min_weight||10,congestion_zone:c.congestion_zone||false,congestion_rate:c.congestion_rate||5,delivery_charge:!!c.delivery_charge,delivery_rate:c.delivery_rate!==undefined&&c.delivery_rate!==null?parseFloat(c.delivery_rate):0,has_addresses:c.has_addresses||false,billing_cycle:c.billing_cycle||'weekly',settles_monthly:!!c.settles_monthly,cycle_weeks:(c.cycle_weeks===0?0:(c.cycle_weeks||4)),cycle_anchor:(c.cycle_anchor?String(c.cycle_anchor).split('T')[0]:''),ticket_format:c.ticket_format||'',dba_name:c.dba_name||'',dba_address:c.dba_address||'',dba_phone:c.dba_phone||'',print_invoice:c.print_invoice!==false,flat_monthly_rate:c.flat_monthly_rate||'',flat_rate_services:c.flat_rate_services||'',invoice_series_next:c.invoice_series_next||''});setShowDba(!!c.dba_name);setShow(true)},style:S.edit},t.edit),
+          React.createElement('button',{onClick:()=>{setEd(c);var nf={name:c.name,address:c.address||'',rate:c.rate,route:c.route,min_weight:c.min_weight||10,congestion_zone:c.congestion_zone||false,congestion_rate:c.congestion_rate||5,delivery_charge:!!c.delivery_charge,delivery_rate:c.delivery_rate!==undefined&&c.delivery_rate!==null?parseFloat(c.delivery_rate):0,has_addresses:c.has_addresses||false,billing_cycle:c.billing_cycle||'weekly',settles_monthly:!!c.settles_monthly,cycle_weeks:(c.cycle_weeks===0?0:(c.cycle_weeks||4)),cycle_anchor:(c.cycle_anchor?String(c.cycle_anchor).split('T')[0]:''),ticket_format:c.ticket_format||'',dba_name:c.dba_name||'',dba_address:c.dba_address||'',dba_phone:c.dba_phone||'',print_invoice:c.print_invoice!==false,flat_monthly_rate:c.flat_monthly_rate||'',flat_rate_services:c.flat_rate_services||'',invoice_series_next:c.invoice_series_next||''};setF(nf);setShowDba(!!c.dba_name);setDraft((function(){var d=peekDraft(String(c.id));if(!d)return null;try{if(JSON.stringify(d.f)===JSON.stringify(nf))return null}catch(e){}return d})());setShow(true)},style:S.edit},t.edit),
           React.createElement('button',{onClick:()=>setShowPrices(c),style:{...S.edit,borderColor:'#f59e0b',color:'#f59e0b'}},t.customPrices),
           c.has_addresses&&React.createElement('button',{onClick:()=>{setShowAddrs(c);loadAddrs(c.id)},style:{...S.edit,borderColor:'#8b5cf6',color:'#a78bfa'}},'\ud83c\udfe0 Addresses'),
           React.createElement('button',{onClick:()=>del(c.id),style:S.del},t.delete))))),
@@ -2198,6 +2257,13 @@ function Cleaners({cleaners,extras,cleanerExtras,notify,loadData,t}){
       React.createElement('div',{style:{background:'#1e293b',borderRadius:'12px',width:'100%',maxWidth:'400px',maxHeight:'90vh',overflow:'auto',border:'1px solid #334155'}},
         React.createElement('div',{style:{display:'flex',justifyContent:'space-between',padding:'16px',borderBottom:'1px solid #334155',position:'sticky',top:0,background:'#1e293b',zIndex:5}},React.createElement('h3',{style:{margin:0}},(ed?t.edit:t.add)+' '+t.cleaners),React.createElement('button',{onClick:()=>setShow(false),style:{background:'none',border:'none',color:'#94a3b8',fontSize:'24px',cursor:'pointer'}},'\u00d7')),
         React.createElement('form',{onSubmit:save,style:{padding:'16px'}},
+          draft&&React.createElement('div',{style:{marginBottom:'14px',padding:'12px',borderRadius:'8px',background:'rgba(245,158,11,0.12)',border:'1px solid #f59e0b'}},
+            React.createElement('div',{style:{color:'#fcd34d',fontWeight:'bold',marginBottom:'4px'}},'Unsaved changes found'),
+            React.createElement('div',{style:{color:'#cbd5e1',fontSize:'13px',lineHeight:'1.45',marginBottom:'10px'}},
+              'You were editing this customer '+draftAge(draft.at)+' and the app closed before saving. Put those changes back?'),
+            React.createElement('div',{style:{display:'flex',gap:'8px'}},
+              React.createElement('button',{type:'button',onClick:restoreDraft,style:{...S.btn,background:'#f59e0b',padding:'9px 14px',fontSize:'13px'}},'Restore them'),
+              React.createElement('button',{type:'button',onClick:discardDraft,style:{padding:'9px 14px',fontSize:'13px',borderRadius:'8px',border:'1px solid #475569',background:'none',color:'#94a3b8',cursor:'pointer',fontFamily:'inherit'}},'Ignore'))),
           React.createElement('div',{style:{marginBottom:'12px'}},React.createElement('label',{style:S.lbl},t.name+' *'),React.createElement('input',{value:f.name,onChange:e=>setF({...f,name:e.target.value}),style:S.inp})),
           React.createElement('div',{style:{marginBottom:'12px'}},React.createElement('label',{style:S.lbl},t.rateLb+' *'),React.createElement('input',{type:'number',step:'0.01',value:f.rate,onChange:e=>setF({...f,rate:parseFloat(e.target.value)}),style:S.inp})),
           React.createElement('div',{style:{marginBottom:'12px'}},React.createElement('label',{style:S.lbl},t.minWeight),React.createElement('input',{type:'number',value:f.min_weight,onChange:e=>setF({...f,min_weight:parseFloat(e.target.value)||10}),style:S.inp})),
@@ -2406,9 +2472,6 @@ if(inv.isFlatRate){
     doc.splitTextToSize(String(inv.flatRateServices),180).forEach(function(ln){doc.text(ln,14,ly);ly+=6});
     ly+=4;
   }
-  doc.setFontSize(8);doc.setTextColor(110);
-  doc.text('Linen collected this period: '+Math.round(inv.flatRateWeight||0)+' lbs across '+inv.orders.length+' pickup'+(inv.orders.length===1?'':'s')+'. For your records - the contract price does not change with weight.',14,ly);
-  doc.setTextColor(0);
   doc.save('Invoice_'+(invoiceId||cleanerName.replace(/[^A-Za-z0-9]+/g,'_'))+'.pdf');
   return;
 }
@@ -2439,7 +2502,9 @@ var hasAddr=inv.cleaner.has_addresses;var rows=inv.orders.map((o,i)=>{var r=[i+1
         React.createElement('div',null,React.createElement('h2',{style:{color:'#1e40af',margin:0,fontSize:'18px'}},inv.cleaner.dba_name||settings.companyName||'WEBSTER AVE LAUNDROMAT'),React.createElement('div',{style:{fontSize:'12px',color:'#64748b'}},inv.cleaner.dba_address||settings.companyAddress||'1363 WEBSTER AVE, NEW YORK, NY 10456'),React.createElement('div',{style:{fontSize:'12px',color:'#64748b'}},inv.cleaner.dba_phone||('Store: '+(settings.storePhone||'929-263-1560')+' | Manager: '+(settings.managerPhone||'347-632-2024')))),
         React.createElement('div',{style:{textAlign:'right'}},React.createElement('h3',{style:{color:'#1e40af',margin:0}},t.invoice),React.createElement('div',{style:{fontSize:'24px',fontWeight:'bold',color:'#1e293b',marginTop:'4px'}},invoiceName(inv.cleaner.name)),React.createElement('div',{style:{fontSize:'12px'}},React.createElement('b',null,t.period),' ',fmtD(inv.start),' - ',fmtD(inv.end)),inv.invoice_no?React.createElement('div',{style:{fontSize:'13px',marginTop:'4px'}},React.createElement('b',null,'Invoice #: '),React.createElement('span',{style:{color:'#1e40af',fontWeight:'bold'}},inv.invoice_no)):null)),
       React.createElement('div',{style:{display:'flex',gap:'8px',marginBottom:'16px'}},React.createElement('button',{onClick:exportPDF,style:{...S.btn,padding:'8px 16px',fontSize:'13px'}},t.exportPDF),React.createElement('button',{onClick:exportExcel,style:{...S.btn,padding:'8px 16px',fontSize:'13px',background:'#059669'}},t.exportExcel)),
-      React.createElement('div',{style:{background:'#1e293b',border:'1px solid #334155',borderRadius:'8px',padding:'12px 16px',marginBottom:'12px',display:'flex',alignItems:'center',justifyContent:'space-between',flexWrap:'wrap',gap:'8px'}},
+      // A flat-rate contract is not weighed, so weight figures here are noise at best
+      // and a number someone could mistake for a billing input at worst.
+      !inv.isFlatRate&&React.createElement('div',{style:{background:'#1e293b',border:'1px solid #334155',borderRadius:'8px',padding:'12px 16px',marginBottom:'12px',display:'flex',alignItems:'center',justifyContent:'space-between',flexWrap:'wrap',gap:'8px'}},
         React.createElement('div',{style:{display:'flex',alignItems:'center',gap:'10px'}},
           React.createElement('span',{style:{fontSize:'16px'}},'\u2696\ufe0f'),
           React.createElement('span',{style:{color:'#94a3b8',fontSize:'13px'}},'Total Weight:'),
@@ -2480,9 +2545,7 @@ var hasAddr=inv.cleaner.has_addresses;var rows=inv.orders.map((o,i)=>{var r=[i+1
               React.createElement('td',{style:{padding:'10px 8px',textAlign:'right',fontWeight:'bold',fontSize:'18px',borderTop:'2px solid #1e40af'}},fmt$(inv.flatMonthlyRate))))),
         inv.flatRateServices?React.createElement('div',{style:{marginTop:'18px'}},
           React.createElement('div',{style:{fontWeight:'bold',textDecoration:'underline',marginBottom:'4px'}},'Services:'),
-          React.createElement('div',{style:{whiteSpace:'pre-wrap'}},inv.flatRateServices)):null,
-        React.createElement('div',{style:{marginTop:'14px',fontSize:'12px',color:'#64748b'}},
-          'Linen collected this period: '+Math.round(inv.flatRateWeight||0)+' lbs across '+inv.orders.length+' pickup'+(inv.orders.length===1?'':'s')+'. Shown for your records only - the contract price above does not change with weight.')):
+          React.createElement('div',{style:{whiteSpace:'pre-wrap'}},inv.flatRateServices)):null):
       inv.orders.length===0?React.createElement('p',{style:{textAlign:'center',color:'#64748b'}},t.noOrders):
         React.createElement('table',{style:{width:'100%',borderCollapse:'collapse',fontSize:'14px'}},
           React.createElement('thead',null,React.createElement('tr',{style:{background:'#f1f5f9'}},
@@ -2549,6 +2612,24 @@ function Payments({cleaners,settings,t,isAdmin,notify}){
     try{ const r=await api.post('/invoice-tracking/backfill-flat',{...bf,preview:true}); setBfPrev(r); }
     catch(e){ setBfMsg(e.message) }
   };
+  // The number is frozen at generation on purpose. When one was issued under the
+  // wrong series there is otherwise no way back, short of deleting the invoice and
+  // losing its paid state. Numbers are unique business-wide, so a clash is reported
+  // by name rather than failing as a 500.
+  const fixInvNo=async(row)=>{
+    var cur=(row.invoice_no==null?'':String(row.invoice_no));
+    var v=prompt('Invoice number for '+fmtD(row.week_start)+' \u2013 '+fmtD(row.week_end)+
+                 '.\n\nNumbers are unique across every customer. Leave blank to clear it.',cur);
+    if(v===null)return;
+    v=String(v).trim();
+    if(v===cur)return;
+    try{
+      var r=await api.put('/invoice-tracking/'+row.id+'/invoice-no',{invoice_no:v===''?null:v});
+      notify('Invoice number '+(r.now==null?'cleared':'set to #'+r.now));
+      await load(payView);
+    }catch(e){ alert(e.message) }
+  };
+
   const bfCommit=async()=>{
     if(!bfPrev||!bfPrev.willCreate){alert('Nothing to create. Press Preview first.');return}
     if(!confirm('Create '+bfPrev.willCreate+' monthly invoice'+(bfPrev.willCreate===1?'':'s')+' for '+bfPrev.cleaner+
@@ -3073,7 +3154,10 @@ function Payments({cleaners,settings,t,isAdmin,notify}){
                     setStmtSel(nx);},style:{width:'20px',height:'20px',accentColor:'#10b981'}})),
                 React.createElement('td',{style:td},
                   React.createElement('div',{style:{fontWeight:'bold'}},fmtD(d.week_start)+' \u2013 '+fmtD(d.week_end)),
-                  d.invoice_no?React.createElement('div',{style:{fontSize:'12px',color:'#64748b'}},'Invoice #'+d.invoice_no):null),
+                  React.createElement('div',{style:{fontSize:'12px',color:'#64748b'}},
+                    d.invoice_no?('Invoice #'+d.invoice_no):'no invoice #',
+                    isAdmin?React.createElement('button',{onClick:function(){fixInvNo(d)},title:'Correct this invoice number',
+                      style:{marginLeft:'6px',background:'none',border:'none',color:'#60a5fa',cursor:'pointer',fontSize:'12px',padding:0,textDecoration:'underline',fontFamily:'inherit'}},'edit'):null)),
                 React.createElement('td',{style:tdR},fmtC(d.invoice_amount)),
                 React.createElement('td',{style:{...tdR,color:'#fca5a5'}},fmtC(stmtBal(d))),
                 React.createElement('td',{style:{...tdR,fontWeight:'bold',color:on?'#34d399':'#e2e8f0'}},fmtC(myRun)));
