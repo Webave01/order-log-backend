@@ -272,6 +272,22 @@ async function initDB() {
       console.error('Could not lift invoice_no_seq:', e.message);
     }
 
+    // Life Skills is invoiced from the Tremont shop, not Webster Ave - the sample
+    // invoice the customer already receives is Kleen Panda letterhead. Fill the DBA
+    // fields once, and only while they are still empty, so a later edit stands.
+    try {
+      const dba = await client.query(
+        `UPDATE cleaners
+            SET dba_name = 'Kleen Panda Laundromat',
+                dba_address = '113 E Tremont Ave, Bronx, NY 10453'
+          WHERE name ILIKE 'Life Skills%'
+            AND (dba_name IS NULL OR dba_name = '')
+          RETURNING name`);
+      if (dba.rows.length) console.log('Set Kleen Panda letterhead on: ' + dba.rows.map(r => r.name).join(', '));
+    } catch (e) {
+      console.error('Could not set Life Skills letterhead:', e.message);
+    }
+
     // Add congestion columns if they don't exist (for existing databases)
     await client.query(`
       ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS congestion_zone BOOLEAN DEFAULT false;
