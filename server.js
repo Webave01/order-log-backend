@@ -245,6 +245,33 @@ async function initDB() {
     // never be confused with a figure printed under the previous scheme.
     await client.query(`CREATE SEQUENCE IF NOT EXISTS invoice_no_seq START WITH 50001 INCREMENT BY 1`);
 
+    // ---------------------------------------------------------------------
+    // invoice_no carries a GLOBAL unique index, so two invoices can never share
+    // a number - an attempt is a hard insert failure, not a silent duplicate.
+    // Databases created before the 50001 start kept counting from 1 (IF NOT
+    // EXISTS leaves an existing sequence alone), which put the house counter in
+    // the same low range as the hand-numbered per-customer series. Those two
+    // ranges climb towards each other and the meeting point is a failed invoice.
+    // Lift the house counter clear of every number a person could type by hand,
+    // once. Numbers already issued are untouched; only the next one moves.
+    // ---------------------------------------------------------------------
+    try {
+      const seqNow = await client.query(`SELECT last_value, is_called FROM invoice_no_seq`);
+      const cur = parseInt(seqNow.rows[0].last_value, 10);
+      if (Number.isFinite(cur) && cur < 50000) {
+        // Never step backwards, and never onto a number already on an invoice.
+        const used = await client.query(
+          `SELECT COALESCE(MAX(invoice_no), 0) AS m FROM invoice_tracking WHERE invoice_no IS NOT NULL`);
+        const floor = Math.max(50000, parseInt(used.rows[0].m, 10) || 0);
+        await client.query(`SELECT setval('invoice_no_seq', $1, true)`, [floor]);
+        console.log('invoice_no_seq lifted from ' + cur + ' to ' + floor +
+                    ' - house numbering now starts at ' + (floor + 1) +
+                    ', clear of hand-numbered customer series.');
+      }
+    } catch (e) {
+      console.error('Could not lift invoice_no_seq:', e.message);
+    }
+
     // Add congestion columns if they don't exist (for existing databases)
     await client.query(`
       ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS congestion_zone BOOLEAN DEFAULT false;
@@ -1291,7 +1318,10 @@ app.post('/api/cleaners', authenticate, requirePerm('cleaners'), async (req, res
   try {
     const result = await pool.query(
       'INSERT INTO cleaners (name, address, rate, route, min_weight, congestion_zone, congestion_rate, delivery_charge, delivery_rate, has_addresses, billing_cycle, settles_monthly, cycle_weeks, cycle_anchor, ticket_format, dba_name, dba_address, dba_phone, print_invoice, flat_monthly_rate, flat_rate_services, invoice_series_next) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) RETURNING *',
-      [name, address, rate, route || 'east', min_weight || 10, congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true, parseFloat(flat_monthly_rate) > 0 ? parseFloat(flat_monthly_rate) : null, flat_rate_services || null, parseInt(invoice_series_next) > 0 ? parseInt(invoice_series_next) : null]
+      // rate reaches Postgres as a numeric. An empty box arrives as '' and the cast
+      // fails with a 500 that looks like the app "losing" the save. A flat-rate
+      // customer legitimately has no $/lb, so an absent rate means 0, not an error.
+      [name, address, (parseFloat(rate) || 0), route || 'east', min_weight || 10, congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true, parseFloat(flat_monthly_rate) > 0 ? parseFloat(flat_monthly_rate) : null, flat_rate_services || null, parseInt(invoice_series_next) > 0 ? parseInt(invoice_series_next) : null]
     );
     res.json(result.rows[0]);
   } catch (err) {
@@ -1305,7 +1335,7 @@ app.put('/api/cleaners/:id', authenticate, requirePerm('cleaners'), async (req, 
   try {
     const result = await pool.query(
       'UPDATE cleaners SET name=$1, address=$2, rate=$3, route=$4, min_weight=$5, congestion_zone=$6, congestion_rate=$7, delivery_charge=$8, delivery_rate=$9, has_addresses=$10, billing_cycle=$11, settles_monthly=$12, cycle_weeks=$13, cycle_anchor=$14, ticket_format=$15, dba_name=$16, dba_address=$17, dba_phone=$18, print_invoice=$19, flat_monthly_rate=$20, flat_rate_services=$21, invoice_series_next=$22 WHERE id=$23 RETURNING *',
-      [name, address, rate, route, min_weight, congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true, parseFloat(flat_monthly_rate) > 0 ? parseFloat(flat_monthly_rate) : null, flat_rate_services || null, parseInt(invoice_series_next) > 0 ? parseInt(invoice_series_next) : null, id]
+      [name, address, (parseFloat(rate) || 0), route, ((min_weight === undefined || min_weight === null || min_weight === '') ? 10 : parseFloat(min_weight)), congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true, parseFloat(flat_monthly_rate) > 0 ? parseFloat(flat_monthly_rate) : null, flat_rate_services || null, parseInt(invoice_series_next) > 0 ? parseInt(invoice_series_next) : null, id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Cleaner not found' });
     res.json(result.rows[0]);
@@ -2859,6 +2889,63 @@ app.post('/api/invoice-tracking/backfill-flat', authenticate, requirePerm('invoi
     res.json({ created, skipped, total: created * amt, seriesSetTo });
   } catch (err) {
     console.error('Backfill flat error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Correct a stored invoice number. The number is frozen at generation on purpose,
+// so this is the only way to fix one issued under the wrong series. The unique
+// index would reject a clash with a 500; catch it here and name the conflict.
+app.put('/api/invoice-tracking/:id/invoice-no', authenticate, adminOnly, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const raw = req.body.invoice_no;
+  const want = (raw === '' || raw === null || raw === undefined) ? null : parseInt(raw, 10);
+  if (!Number.isFinite(id)) return res.status(400).json({ error: 'Bad invoice id.' });
+  if (want !== null && (!Number.isFinite(want) || want < 1))
+    return res.status(400).json({ error: 'Invoice number must be a whole number above zero, or blank to clear it.' });
+  try {
+    const row = await pool.query(
+      `SELECT it.id, it.invoice_no, it.week_start, it.week_end, c.name
+         FROM invoice_tracking it JOIN cleaners c ON c.id = it.cleaner_id
+        WHERE it.id = $1`, [id]);
+    if (!row.rows.length) return res.status(404).json({ error: 'That invoice no longer exists.' });
+
+    if (want !== null) {
+      const clash = await pool.query(
+        `SELECT it.id, c.name, it.week_start FROM invoice_tracking it
+           JOIN cleaners c ON c.id = it.cleaner_id
+          WHERE it.invoice_no = $1 AND it.id <> $2 LIMIT 1`, [want, id]);
+      if (clash.rows.length) {
+        const k = clash.rows[0];
+        // pg hands back a Date here. Date.toString() begins "Thu Oct 01 ...", so
+        // splitting on 'T' eats the whole string - toISOString is the only form
+        // where the T is the date/time separator.
+        const when = (k.week_start instanceof Date)
+          ? k.week_start.toISOString().split('T')[0]
+          : String(k.week_start || '').slice(0, 10);
+        return res.status(409).json({
+          error: 'Invoice #' + want + ' is already on ' + k.name + "'s invoice for " +
+                 when + '. Invoice numbers are unique across every customer.' });
+      }
+    }
+
+    const up = await pool.query(
+      `UPDATE invoice_tracking SET invoice_no = $2, invoice_no_at = NOW() WHERE id = $1
+       RETURNING invoice_no`, [id, want]);
+
+    // Keep the customer's own counter ahead of a number just placed by hand,
+    // so the next generated invoice cannot land on it.
+    if (want !== null) {
+      await pool.query(
+        `UPDATE cleaners SET invoice_series_next = GREATEST(COALESCE(invoice_series_next, 0), $2)
+          WHERE id = (SELECT cleaner_id FROM invoice_tracking WHERE id = $1)
+            AND invoice_series_next IS NOT NULL`, [id, want + 1]);
+    }
+    res.json({ ok: true, was: row.rows[0].invoice_no, now: up.rows[0].invoice_no, cleaner: row.rows[0].name });
+  } catch (err) {
+    if (err.code === '23505')
+      return res.status(409).json({ error: 'Invoice #' + want + ' is already used by another invoice.' });
+    console.error('Invoice-no edit error:', err);
     res.status(500).json({ error: err.message });
   }
 });
