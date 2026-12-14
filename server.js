@@ -286,6 +286,17 @@ async function initDB() {
       ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS dba_address VARCHAR(255);
       ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS dba_phone VARCHAR(50);
       ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS print_invoice BOOLEAN;
+      -- Most extras are a flat charge: brought in alone, the order is just that charge.
+      -- A few items are handled like ordinary laundry (a small rug), so an order holding
+      -- only one of those owes the cleaner's weight minimum instead.
+      ALTER TABLE extras ADD COLUMN IF NOT EXISTS counts_as_laundry BOOLEAN DEFAULT false;
+      -- Flat-rate customers (a school on a fixed monthly contract) are not billed by
+      -- weight at all: one agreed amount a month whatever the pounds, with the scope
+      -- of the agreement printed on the invoice, and often their own invoice numbers
+      -- carried over from whatever they were billed on before this app.
+      ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS flat_monthly_rate DECIMAL(10,2);
+      ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS flat_rate_services TEXT;
+      ALTER TABLE cleaners ADD COLUMN IF NOT EXISTS invoice_series_next INTEGER;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_address VARCHAR(255);
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_apt VARCHAR(50);
     `);
@@ -1276,11 +1287,11 @@ app.get('/api/cleaners', authenticate, async (req, res) => {
 });
 
 app.post('/api/cleaners', authenticate, requirePerm('cleaners'), async (req, res) => {
-  const { name, address, rate, route, min_weight, congestion_zone, congestion_rate, delivery_charge, delivery_rate, has_addresses, billing_cycle, settles_monthly, cycle_weeks, cycle_anchor, ticket_format, dba_name, dba_address, dba_phone, print_invoice } = req.body;
+  const { name, address, rate, route, min_weight, congestion_zone, congestion_rate, delivery_charge, delivery_rate, has_addresses, billing_cycle, settles_monthly, cycle_weeks, cycle_anchor, ticket_format, dba_name, dba_address, dba_phone, print_invoice, flat_monthly_rate, flat_rate_services, invoice_series_next } = req.body;
   try {
     const result = await pool.query(
-      'INSERT INTO cleaners (name, address, rate, route, min_weight, congestion_zone, congestion_rate, delivery_charge, delivery_rate, has_addresses, billing_cycle, settles_monthly, cycle_weeks, cycle_anchor, ticket_format, dba_name, dba_address, dba_phone, print_invoice) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING *',
-      [name, address, rate, route || 'east', min_weight || 10, congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true]
+      'INSERT INTO cleaners (name, address, rate, route, min_weight, congestion_zone, congestion_rate, delivery_charge, delivery_rate, has_addresses, billing_cycle, settles_monthly, cycle_weeks, cycle_anchor, ticket_format, dba_name, dba_address, dba_phone, print_invoice, flat_monthly_rate, flat_rate_services, invoice_series_next) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) RETURNING *',
+      [name, address, rate, route || 'east', min_weight || 10, congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true, parseFloat(flat_monthly_rate) > 0 ? parseFloat(flat_monthly_rate) : null, flat_rate_services || null, parseInt(invoice_series_next) > 0 ? parseInt(invoice_series_next) : null]
     );
     res.json(result.rows[0]);
   } catch (err) {
@@ -1290,11 +1301,11 @@ app.post('/api/cleaners', authenticate, requirePerm('cleaners'), async (req, res
 
 app.put('/api/cleaners/:id', authenticate, requirePerm('cleaners'), async (req, res) => {
   const { id } = req.params;
-  const { name, address, rate, route, min_weight, congestion_zone, congestion_rate, delivery_charge, delivery_rate, has_addresses, billing_cycle, settles_monthly, cycle_weeks, cycle_anchor, ticket_format, dba_name, dba_address, dba_phone, print_invoice } = req.body;
+  const { name, address, rate, route, min_weight, congestion_zone, congestion_rate, delivery_charge, delivery_rate, has_addresses, billing_cycle, settles_monthly, cycle_weeks, cycle_anchor, ticket_format, dba_name, dba_address, dba_phone, print_invoice, flat_monthly_rate, flat_rate_services, invoice_series_next } = req.body;
   try {
     const result = await pool.query(
-      'UPDATE cleaners SET name=$1, address=$2, rate=$3, route=$4, min_weight=$5, congestion_zone=$6, congestion_rate=$7, delivery_charge=$8, delivery_rate=$9, has_addresses=$10, billing_cycle=$11, settles_monthly=$12, cycle_weeks=$13, cycle_anchor=$14, ticket_format=$15, dba_name=$16, dba_address=$17, dba_phone=$18, print_invoice=$19 WHERE id=$20 RETURNING *',
-      [name, address, rate, route, min_weight, congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true, id]
+      'UPDATE cleaners SET name=$1, address=$2, rate=$3, route=$4, min_weight=$5, congestion_zone=$6, congestion_rate=$7, delivery_charge=$8, delivery_rate=$9, has_addresses=$10, billing_cycle=$11, settles_monthly=$12, cycle_weeks=$13, cycle_anchor=$14, ticket_format=$15, dba_name=$16, dba_address=$17, dba_phone=$18, print_invoice=$19, flat_monthly_rate=$20, flat_rate_services=$21, invoice_series_next=$22 WHERE id=$23 RETURNING *',
+      [name, address, rate, route, min_weight, congestion_zone || false, congestion_rate || 5.00, delivery_charge || false, parseFloat(delivery_rate) || 0, has_addresses || false, billing_cycle || 'weekly', settles_monthly || false, (cycle_weeks === undefined || cycle_weeks === null || cycle_weeks === '') ? 4 : parseInt(cycle_weeks), cycle_anchor || null, ticket_format || null, dba_name || null, dba_address || null, dba_phone || null, print_invoice === false ? false : true, parseFloat(flat_monthly_rate) > 0 ? parseFloat(flat_monthly_rate) : null, flat_rate_services || null, parseInt(invoice_series_next) > 0 ? parseInt(invoice_series_next) : null, id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Cleaner not found' });
     res.json(result.rows[0]);
@@ -1506,9 +1517,9 @@ app.get('/api/extras', authenticate, async (req, res) => {
 });
 
 app.post('/api/extras', authenticate, requirePerm('extras'), async (req, res) => {
-  const { name, price, category } = req.body;
+  const { name, price, category, counts_as_laundry } = req.body;
   try {
-    const result = await pool.query('INSERT INTO extras (name, price, category) VALUES ($1, $2, $3) RETURNING *', [name, price, category || 'Other']);
+    const result = await pool.query('INSERT INTO extras (name, price, category, counts_as_laundry) VALUES ($1, $2, $3, $4) RETURNING *', [name, price, category || 'Other', counts_as_laundry === true]);
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
@@ -1516,9 +1527,9 @@ app.post('/api/extras', authenticate, requirePerm('extras'), async (req, res) =>
 });
 
 app.put('/api/extras/:id', authenticate, requirePerm('extras'), async (req, res) => {
-  const { name, price, category } = req.body;
+  const { name, price, category, counts_as_laundry } = req.body;
   try {
-    const result = await pool.query('UPDATE extras SET name=$1, price=$2, category=$3 WHERE id=$4 RETURNING *', [name, price, category, req.params.id]);
+    const result = await pool.query('UPDATE extras SET name=$1, price=$2, category=$3, counts_as_laundry=$4 WHERE id=$5 RETURNING *', [name, price, category, counts_as_laundry === true, req.params.id]);
     if (result.rows.length === 0) return res.status(404).json({ error: 'Extra not found' });
     res.json(result.rows[0]);
   } catch (err) {
@@ -1662,7 +1673,13 @@ app.get('/api/reports/invoice', authenticate, requirePerm('invoices'), async (re
 
     const orders = ordersResult.rows.map(o => {
       const minWeight = parseFloat(o.min_weight) || 10;
-      const billedWeight = Math.max(parseFloat(o.weight), parseFloat(o.weight) > 0 ? minWeight : 0);
+      // Most extras are a flat charge: brought in on their own, the order is that charge
+        // and nothing else. An item flagged "counts as laundry" on the Extras tab (a small
+        // rug) is washed like ordinary clothes, so an order holding only those owes the
+        // cleaner's weight minimum. Inside a weighed order either kind adds only its price.
+        const laundryLike = (o.extras || []).some(id => extrasMap[id] && extrasMap[id].counts_as_laundry);
+        const billedWeight = Math.max(parseFloat(o.weight) || 0,
+          (parseFloat(o.weight) > 0 || laundryLike) ? minWeight : 0);
       const rate = parseFloat(o.cleaner_rate);
       const mult = o.service_type === 'same-day' ? (settings.sameDayMult || 1) : 1;
       const base = billedWeight * rate * mult;
@@ -1707,7 +1724,7 @@ app.get('/api/reports/invoice', authenticate, requirePerm('invoices'), async (re
       deliveryCharge = deliveryStops * parseFloat(cleaner.delivery_rate || 0);
     }
 
-    const grandTotal = ordersTotal + congestionSurcharge + deliveryCharge;
+    let grandTotal = ordersTotal + congestionSurcharge + deliveryCharge;
 
     // The permanent invoice number, if this period has been generated in Payments.
     // Looked up, never calculated - so Payments, the Invoices tab and the PDF all
@@ -1721,9 +1738,20 @@ app.get('/api/reports/invoice', authenticate, requirePerm('invoices'), async (re
       if (inv.rows.length) invoiceNo = inv.rows[0].invoice_no;
     } catch (e) { /* numbering is informational - never fail the invoice over it */ }
 
+    // A flat-rate customer's invoice is the contract price and a line saying what it
+    // covers - not a list of pickups. The weight still gets reported so Troy can see
+    // whether they are inside the allowance he agreed to.
+    const flatMonthlyRate = parseFloat(cleaner?.flat_monthly_rate || 0);
+    const isFlatRate = flatMonthlyRate > 0;
+    if (isFlatRate) grandTotal = flatMonthlyRate;
+
     res.json({
       orders,
       ordersTotal,
+      isFlatRate,
+      flatMonthlyRate,
+      flatRateServices: cleaner?.flat_rate_services || '',
+      flatRateWeight: orders.reduce((t, o) => t + parseFloat(o.weight || 0), 0),
       congestionZone: cleaner?.congestion_zone || false,
       congestionRate: parseFloat(cleaner?.congestion_rate || 5),
       congestionDays,
@@ -1788,7 +1816,13 @@ app.get('/api/reports/invoices-all', authenticate, requirePerm('invoices'), asyn
 
       const orders = ordersResult.rows.map(o => {
         const minWeight = parseFloat(cleaner.min_weight) || 10;
-        const billedWeight = Math.max(parseFloat(o.weight), parseFloat(o.weight) > 0 ? minWeight : 0);
+        // Most extras are a flat charge: brought in on their own, the order is that charge
+        // and nothing else. An item flagged "counts as laundry" on the Extras tab (a small
+        // rug) is washed like ordinary clothes, so an order holding only those owes the
+        // cleaner's weight minimum. Inside a weighed order either kind adds only its price.
+        const laundryLike = (o.extras || []).some(id => extrasMap[id] && extrasMap[id].counts_as_laundry);
+        const billedWeight = Math.max(parseFloat(o.weight) || 0,
+          (parseFloat(o.weight) > 0 || laundryLike) ? minWeight : 0);
         const rate = parseFloat(cleaner.rate);
         const mult = o.service_type === 'same-day' ? (settings.sameDayMult || 1) : 1;
         const base = billedWeight * rate * mult;
@@ -1830,9 +1864,15 @@ app.get('/api/reports/invoices-all', authenticate, requirePerm('invoices'), asyn
         deliveryCharge = deliveryStops * parseFloat(cleaner.delivery_rate || 0);
       }
 
-      const grandTotal = ordersTotal + congestionSurcharge + deliveryCharge;
+      const flatMonthlyRate = parseFloat(cleaner.flat_monthly_rate || 0);
+      const isFlatRate = flatMonthlyRate > 0;
+      const grandTotal = isFlatRate ? flatMonthlyRate
+                                    : (ordersTotal + congestionSurcharge + deliveryCharge);
 
       invoices.push({
+        isFlatRate, flatMonthlyRate,
+        flatRateServices: cleaner.flat_rate_services || '',
+        flatRateWeight: orders.reduce((t2, o) => t2 + parseFloat(o.weight || 0), 0),
         cleaner,
         orders,
         ordersTotal,
@@ -2032,7 +2072,13 @@ app.get('/api/reports/daily-stats', authenticate, requirePerm('reports'), async 
 
       const cleanerPrices = cleanerExtrasMap[o.cleaner_id] || {};
       const minWeight = parseFloat(cleaner.min_weight) || 10;
-      const billedWeight = Math.max(parseFloat(o.weight), parseFloat(o.weight) > 0 ? minWeight : 0);
+      // Most extras are a flat charge: brought in on their own, the order is that charge
+        // and nothing else. An item flagged "counts as laundry" on the Extras tab (a small
+        // rug) is washed like ordinary clothes, so an order holding only those owes the
+        // cleaner's weight minimum. Inside a weighed order either kind adds only its price.
+        const laundryLike = (o.extras || []).some(id => extrasMap[id] && extrasMap[id].counts_as_laundry);
+        const billedWeight = Math.max(parseFloat(o.weight) || 0,
+          (parseFloat(o.weight) > 0 || laundryLike) ? minWeight : 0);
       const mult = o.service_type === 'same-day' ? (settings.sameDayMult || 1) : 1;
       const base = billedWeight * parseFloat(cleaner.rate) * mult;
       const extrasTotal = (o.extras || []).reduce((sum, id) => {
@@ -2258,7 +2304,11 @@ app.post('/api/invoice-tracking/generate-week', authenticate, requirePerm('invoi
         'SELECT id, order_num, cleaner_id, weight, service_type, pickup_date, bag_color, extras, notes, staff_name, price_adjustment, customer_address, customer_apt, created_at FROM orders WHERE cleaner_id = $1 AND pickup_date >= $2 AND pickup_date <= $3 AND deleted_at IS NULL',
         [cleaner.id, week_start, genEnd]
       );
-      if (orders.rows.length === 0) { noOrders.push(cleaner.name); continue; }
+      // A flat-rate customer owes the agreed amount whether or not a single bag moved
+      // that period, so an empty order list must not skip them the way it skips
+      // everybody else.
+      const flatRate = parseFloat(cleaner.flat_monthly_rate || 0);
+      if (!(flatRate > 0) && orders.rows.length === 0) { noOrders.push(cleaner.name); continue; }
 
       const cleanerPrices = cleanerExtrasMap[cleaner.id] || {};
       const uniquePickupDates = new Set();
@@ -2266,7 +2316,13 @@ app.post('/api/invoice-tracking/generate-week', authenticate, requirePerm('invoi
       let total = 0;
       for (const o of orders.rows) {
         const minWeight = parseFloat(cleaner.min_weight) || 10;
-        const billedWeight = Math.max(parseFloat(o.weight), parseFloat(o.weight) > 0 ? minWeight : 0);
+        // Most extras are a flat charge: brought in on their own, the order is that charge
+        // and nothing else. An item flagged "counts as laundry" on the Extras tab (a small
+        // rug) is washed like ordinary clothes, so an order holding only those owes the
+        // cleaner's weight minimum. Inside a weighed order either kind adds only its price.
+        const laundryLike = (o.extras || []).some(id => extrasMap[id] && extrasMap[id].counts_as_laundry);
+        const billedWeight = Math.max(parseFloat(o.weight) || 0,
+          (parseFloat(o.weight) > 0 || laundryLike) ? minWeight : 0);
         const base = billedWeight * parseFloat(cleaner.rate) * (o.service_type === 'same-day' ? (settings.sameDayMult || 1) : 1);
         const extrasTotal = (o.extras || []).reduce((sum, id) => {
           const customPrice = cleanerPrices[id];
@@ -2287,9 +2343,32 @@ app.post('/api/invoice-tracking/generate-week', authenticate, requirePerm('invoi
         total += uniquePickupDates.size * parseFloat(cleaner.delivery_rate || 0);
       }
 
+      // The contract price replaces everything computed above. Weight, extras,
+      // congestion and delivery are all inside the agreed figure.
+      if (flatRate > 0) total = flatRate;
+
       // Reuse the number this cleaner/week already had; only a genuinely new invoice
       // draws from the sequence. On conflict the number is left alone entirely.
       const kept = keptNumbers[cleaner.id];
+
+      // Some customers came with an invoice sequence of their own, run long before
+      // this app existed (Life Skills is on #167). Draw from that series instead of
+      // the house one - but only for a row that does not already exist, or a repeated
+      // Generate would burn a number the customer never sees.
+      let seriesNo = null;
+      if (!kept && cleaner.invoice_series_next) {
+        const already = await pool.query(
+          'SELECT 1 FROM invoice_tracking WHERE cleaner_id = $1 AND week_start = $2',
+          [cleaner.id, week_start]);
+        if (already.rows.length === 0) {
+          const bump = await pool.query(
+            `UPDATE cleaners SET invoice_series_next = invoice_series_next + 1
+             WHERE id = $1 AND invoice_series_next IS NOT NULL
+             RETURNING invoice_series_next - 1 AS used`, [cleaner.id]);
+          if (bump.rows.length) seriesNo = bump.rows[0].used;
+        }
+      }
+
       await pool.query(
         `INSERT INTO invoice_tracking (cleaner_id, week_start, week_end, invoice_amount, billing_cycle, invoice_no, invoice_no_at)
          VALUES ($1, $2, $3, $4, $5,
@@ -2298,7 +2377,7 @@ app.post('/api/invoice-tracking/generate-week', authenticate, requirePerm('invoi
          ON CONFLICT (cleaner_id, week_start) DO UPDATE
            SET invoice_amount = $4, week_end = $3, billing_cycle = $5`,
         [cleaner.id, week_start, week_end, total, billing_cycle || 'weekly',
-         kept ? kept.no : null, kept ? kept.at : null]
+         kept ? kept.no : seriesNo, kept ? kept.at : null]
       );
       generated++;
     }
@@ -2551,7 +2630,10 @@ app.get('/api/invoice-tracking/drift', authenticate, requirePerm('invoices'), as
       live AS (
         SELECT it.id,
                COALESCE(SUM(
-                 GREATEST(o.weight, CASE WHEN o.weight > 0 THEN c.min_weight ELSE 0 END)
+                 GREATEST(o.weight, CASE WHEN o.weight > 0 OR EXISTS (
+                            SELECT 1 FROM extras ex
+                            WHERE ex.id = ANY(o.extras) AND ex.counts_as_laundry IS TRUE)
+                          THEN c.min_weight ELSE 0 END)
                  * c.rate
                  * CASE WHEN o.service_type = 'same-day'
                         THEN COALESCE((SELECT value::numeric FROM s), 1) ELSE 1 END
@@ -2603,6 +2685,9 @@ app.get('/api/invoice-tracking/drift', authenticate, requirePerm('invoices'), as
         -- it is information nobody acts on - and the Update button beside it would
         -- overwrite a settled figure. Unpaid weeks only.
         AND it.status = 'unpaid'
+        -- A flat-rate invoice is a contract price. It never derives from the orders,
+        -- so re-pricing it from them would report drift on every single period.
+        AND COALESCE(c.flat_monthly_rate, 0) = 0
       ORDER BY ABS(live.orders_total + COALESCE(live.cong_days,0) * COALESCE(live.cong_rate,0) + COALESCE(live.del_stops,0) * COALESCE(live.del_rate,0) - it.invoice_amount) DESC
       LIMIT 500`, params);
 
@@ -2697,6 +2782,87 @@ app.post('/api/invoice-tracking/:id/resync', authenticate, requirePerm('invoices
 // dry_run (the default) performs NO writes - it reports exactly what would happen.
 // Send {"dry_run": false} to apply.
 // ---------------------------------------------------------------------------
+// Bring a flat-rate customer's past months onto the books. They were invoiced long
+// before this app, on their own number series, so the history has to be entered rather
+// than generated. Always called twice: once with preview, once to commit.
+app.post('/api/invoice-tracking/backfill-flat', authenticate, requirePerm('invoices'), async (req, res) => {
+  const { cleaner_id, start_month, end_month, amount, first_invoice_no, mark_paid, preview } = req.body;
+  try {
+    if (!cleaner_id || !start_month || !end_month) return res.status(400).json({ error: 'Pick the cleaner and the first and last month.' });
+    const amt = parseFloat(amount);
+    if (!(amt > 0)) return res.status(400).json({ error: 'Enter the monthly amount.' });
+    const c = await pool.query('SELECT * FROM cleaners WHERE id = $1', [cleaner_id]);
+    if (!c.rows.length) return res.status(404).json({ error: 'Cleaner not found' });
+
+    const [sy, sm] = String(start_month).split('-').map(Number);
+    const [ey, em] = String(end_month).split('-').map(Number);
+    if (!sy || !sm || !ey || !em) return res.status(400).json({ error: 'Months must look like 2026-01.' });
+
+    let no = parseInt(first_invoice_no);
+    const rows = [];
+    let y = sy, m = sm;
+    while (y < ey || (y === ey && m <= em)) {
+      const first = new Date(Date.UTC(y, m - 1, 1));
+      const last  = new Date(Date.UTC(y, m, 0));
+      const ws = first.toISOString().split('T')[0];
+      const we = last.toISOString().split('T')[0];
+      const existing = await pool.query(
+        'SELECT invoice_amount, status, invoice_no FROM invoice_tracking WHERE cleaner_id = $1 AND week_start = $2', [cleaner_id, ws]);
+      rows.push({
+        month: ws.slice(0, 7), week_start: ws, week_end: we,
+        amount: amt,
+        invoice_no: Number.isFinite(no) ? no : null,
+        already: existing.rows.length > 0,
+        existing_amount: existing.rows.length ? parseFloat(existing.rows[0].invoice_amount) : null,
+        existing_status: existing.rows.length ? existing.rows[0].status : null
+      });
+      if (Number.isFinite(no)) no++;
+      m++; if (m > 12) { m = 1; y++; }
+      if (rows.length > 60) break;
+    }
+
+    if (preview) {
+      return res.json({ preview: true, cleaner: c.rows[0].name, rows,
+        willCreate: rows.filter(r => !r.already).length,
+        willSkip: rows.filter(r => r.already).length,
+        total: rows.filter(r => !r.already).length * amt });
+    }
+
+    let created = 0, skipped = 0;
+    for (const r of rows) {
+      if (r.already) { skipped++; continue; }
+      await pool.query(
+        `INSERT INTO invoice_tracking
+           (cleaner_id, week_start, week_end, invoice_amount, amount_paid, status, paid_date, billing_cycle, invoice_no, invoice_no_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'monthly',$8,NOW())
+         ON CONFLICT (cleaner_id, week_start) DO NOTHING`,
+        [cleaner_id, r.week_start, r.week_end, r.amount,
+         mark_paid ? r.amount : 0, mark_paid ? 'paid' : 'unpaid',
+         mark_paid ? r.week_end : null, r.invoice_no]);
+      created++;
+    }
+
+    // Push the cleaner's live counter past every number this backfill used, so the
+    // next invoice generated cannot reuse one that has already been sent out.
+    // Only ever moves forward - a counter already ahead is left alone.
+    let seriesSetTo = null;
+    const highest = rows.reduce((h, r) => (Number.isFinite(r.invoice_no) && r.invoice_no > h ? r.invoice_no : h), 0);
+    if (created > 0 && highest > 0) {
+      const up = await pool.query(
+        `UPDATE cleaners
+            SET invoice_series_next = GREATEST(COALESCE(invoice_series_next, 0), $2)
+          WHERE id = $1
+          RETURNING invoice_series_next`, [cleaner_id, highest + 1]);
+      if (up.rows.length) seriesSetTo = up.rows[0].invoice_series_next;
+    }
+
+    res.json({ created, skipped, total: created * amt, seriesSetTo });
+  } catch (err) {
+    console.error('Backfill flat error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/invoice-tracking/migrate-monthly', authenticate, adminOnly, async (req, res) => {
   const dryRun = req.body.dry_run !== false;
   // Cleaners whose billable unit really is the 1st-to-last-day calendar month.
